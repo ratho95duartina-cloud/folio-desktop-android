@@ -141,14 +141,25 @@ class App {
     this.lighting.restore(); // the room light left on last time
     this.ui.syncLight(this.lighting);
     store.persist();
-    requestAnimationFrame((t) => this.frame(t));
+    this.ensureLoop();
     setTimeout(() => this.reader.warm(), 1500); // the open book's parts and shaders, before the first one opens
+  }
+
+  targetPixelRatio() {
+    const raw = window.devicePixelRatio || 1;
+    const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    const large = window.innerWidth * window.innerHeight > 1200000;
+    // On large high-DPI tablets (e.g. Tab S9 Ultra), capping DPR at 1.5 cuts GPU fill-rate by ~44%.
+    return Math.min(raw, coarse && large ? 1.5 : 2);
   }
 
   // ================================================================= renderer & scene
   initRenderer() {
-    const r = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
-    r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const rawDpr = window.devicePixelRatio || 1;
+    const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    const antialias = !(coarse && rawDpr >= 2);
+    const r = new THREE.WebGLRenderer({ canvas: this.canvas, antialias, alpha: true, powerPreference: 'high-performance' });
+    r.setPixelRatio(this.targetPixelRatio());
     r.setClearColor(0x000000, 0);
     r.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer = r;
@@ -206,7 +217,7 @@ class App {
     this.h = h;
     this.lightRate = 30; // how often a second moving light is drawn; frame() lowers it where the device can't keep up
     this.strain = 0;
-    const ratio = Math.min(window.devicePixelRatio || 1, 2); // (another screen, or the browser's own zoom, changes it)
+    const ratio = this.targetPixelRatio(); // (another screen, or the browser's own zoom, changes it)
     if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
@@ -236,8 +247,18 @@ class App {
     return (2 * Math.tan((FOV * DEG) / 2) * dist) / this.height;
   }
 
+  ensureLoop() {
+    if (this.rafId || document.hidden) return;
+    if (this.lightTimer) {
+      clearTimeout(this.lightTimer);
+      this.lightTimer = 0;
+    }
+    this.rafId = requestAnimationFrame((t) => this.frame(t));
+  }
+
   invalidate() {
     this.dirty = Math.max(this.dirty, 2);
+    this.ensureLoop();
   }
 
   // ================================================================= library
@@ -1593,7 +1614,7 @@ class App {
 
   // ================================================================= loop
   frame(tms) {
-    requestAnimationFrame((t) => this.frame(t));
+    this.rafId = 0;
     if (document.hidden) return;
     const t = tms / 1000;
     const gap = t - this.lastT;
@@ -1622,6 +1643,7 @@ class App {
         const at = this.pending.at ?? null;
         this.pending = null;
         this.reader.open(e, { at });
+        busy = true;
       }
     }
 
@@ -1651,6 +1673,17 @@ class App {
       this.lastRenderT = t;
       this.dirty--;
       this.draw();
+    }
+
+    // Sleep completely when idle; wake immediately via invalidate(), or on a timer for animated lights.
+    if (busy || this.dirty > 0 || (this.pending && !this.reader.isOpen)) {
+      this.ensureLoop();
+    } else if (lightFps) {
+      const wait = Math.max(16, Math.round(1000 / (lightFps + 1)));
+      this.lightTimer = setTimeout(() => {
+        this.lightTimer = 0;
+        this.ensureLoop();
+      }, wait);
     }
   }
 

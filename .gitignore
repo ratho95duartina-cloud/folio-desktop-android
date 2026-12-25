@@ -8,6 +8,7 @@
 android/build/
 android/assets/web/
 windows/web/
+dist-web/
 
 # OS / editor noise
 .DS_Store

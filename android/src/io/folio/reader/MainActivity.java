@@ -512,7 +512,7 @@ public class MainActivity extends Activity {
                 if ("index.html".equals(reqPath) || "manifest.webmanifest".equals(reqPath) || "sw.js".equals(reqPath)) {
                     headers.put("Cache-Control", "no-cache");
                 } else {
-                    headers.put("Cache-Control", "public, max-age=86400");
+                    headers.put("Cache-Control", "public, max-age=31536000, immutable");
                 }
                 return new WebResourceResponse(mime, encoding, 200, "OK", headers, is);
             } catch (IOException e) {

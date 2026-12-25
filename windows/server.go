@@ -234,7 +234,7 @@ func newHandler(inbox *fileInbox) (http.Handler, error) {
 		if cleanPath == "/sw.js" || cleanPath == "/manifest.webmanifest" {
 			w.Header().Set("Cache-Control", "no-cache")
 		} else {
-			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
 
 		// Override MIME explicitly so Windows registry settings never break ES modules.
