@@ -1,15 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"crypto/rand"
 	"embed"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,8 +24,11 @@ import (
 var embeddedFiles embed.FS
 
 const (
-	healthPath  = "/__folio_desktop_health"
-	healthToken = "folio-desktop-ok"
+	healthPath    = "/__folio_desktop_health"
+	healthToken   = "folio-desktop-ok"
+	inboxPath     = "/__folio_inbox"
+	inboxFilePref = "/__folio_inbox/"
+	inboxAddPath  = "/__folio_inbox/add"
 )
 
 var fixedPorts = []int{47193, 47194, 47195, 47196, 47197, 47198, 47199, 47200}
@@ -42,6 +52,88 @@ var extraMIME = map[string]string{
 	".ico":         "image/x-icon",
 	".txt":         "text/plain; charset=utf-8",
 	".md":          "text/markdown; charset=utf-8",
+	".pdf":         "application/pdf",
+	".epub":        "application/epub+zip",
+}
+
+type inboxItem struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+	path string
+}
+
+type fileInbox struct {
+	mu       sync.Mutex
+	items    map[string]inboxItem
+	pending  []inboxItem
+	onNotify func()
+}
+
+func newFileInbox() *fileInbox {
+	return &fileInbox{
+		items: make(map[string]inboxItem),
+	}
+}
+
+func randomID() string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func isSupportedBookPath(p string) bool {
+	ext := strings.ToLower(filepath.Ext(p))
+	return ext == ".pdf" || ext == ".epub" || ext == ".txt" || ext == ".md" || ext == ".zip"
+}
+
+func (in *fileInbox) addFiles(paths []string) int {
+	added := 0
+	in.mu.Lock()
+	for _, p := range paths {
+		clean := filepath.Clean(p)
+		if !isSupportedBookPath(clean) {
+			continue
+		}
+		info, err := os.Stat(clean)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		item := inboxItem{
+			ID:   randomID(),
+			Name: filepath.Base(clean),
+			Type: contentTypeFor(clean),
+			path: clean,
+		}
+		in.items[item.ID] = item
+		in.pending = append(in.pending, item)
+		added++
+	}
+	notify := in.onNotify
+	in.mu.Unlock()
+	if added > 0 && notify != nil {
+		notify()
+	}
+	return added
+}
+
+func (in *fileInbox) drain() []inboxItem {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	out := make([]inboxItem, len(in.pending))
+	copy(out, in.pending)
+	in.pending = nil
+	return out
+}
+
+func (in *fileInbox) take(id string) (inboxItem, bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	item, ok := in.items[id]
+	if ok {
+		delete(in.items, id)
+	}
+	return item, ok
 }
 
 func registerMIMETypes() {
@@ -51,7 +143,7 @@ func registerMIMETypes() {
 }
 
 func contentTypeFor(name string) string {
-	ext := strings.ToLower(path.Ext(name))
+	ext := strings.ToLower(path.Ext(strings.ReplaceAll(name, "\\", "/")))
 	if typ, ok := extraMIME[ext]; ok {
 		return typ
 	}
@@ -61,7 +153,7 @@ func contentTypeFor(name string) string {
 	return "application/octet-stream"
 }
 
-func newHandler() (http.Handler, error) {
+func newHandler(inbox *fileInbox) (http.Handler, error) {
 	registerMIMETypes()
 	sub, err := fs.Sub(embeddedFiles, "web")
 	if err != nil {
@@ -74,10 +166,56 @@ func newHandler() (http.Handler, error) {
 	fileServer := http.FileServer(http.FS(sub))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == healthPath {
+		switch r.URL.Path {
+		case healthPath:
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_, _ = w.Write([]byte(healthToken))
+			return
+
+		case inboxPath:
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			if inbox == nil {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(inbox.drain())
+			return
+
+		case inboxAddPath:
+			if r.Method != http.MethodPost || inbox == nil {
+				http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			// Only accept local loopback IPC calls
+			host, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil || (host != "127.0.0.1" && host != "::1") {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			var req struct {
+				Paths []string `json:"paths"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
+			}
+			inbox.addFiles(req.Paths)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		if strings.HasPrefix(r.URL.Path, inboxFilePref) && inbox != nil {
+			id := strings.TrimPrefix(r.URL.Path, inboxFilePref)
+			item, ok := inbox.take(id)
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", item.Type)
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeFile(w, r, item.path)
 			return
 		}
 
@@ -120,13 +258,32 @@ func isFolioRunning(addr string) bool {
 	return err == nil && strings.TrimSpace(string(body)) == healthToken
 }
 
+func forwardFilesToExisting(addr string, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	body, err := json.Marshal(map[string][]string{"paths": paths})
+	if err != nil {
+		return
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Post("http://"+addr+inboxAddPath, "application/json", bytes.NewReader(body))
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
 // startServer binds to a deterministic loopback port so IndexedDB/localStorage
 // persist across launches. If another Folio instance already holds the port,
-// reuseExisting returns true with its URL.
-func startServer() (url string, server *http.Server, reuseExisting bool, err error) {
-	handler, err := newHandler()
+// reuseExisting returns true with its URL and forwards any CLI file paths.
+func startServer(initialPaths []string) (url string, server *http.Server, inbox *fileInbox, reuseExisting bool, err error) {
+	inbox = newFileInbox()
+	if len(initialPaths) > 0 {
+		inbox.addFiles(initialPaths)
+	}
+	handler, err := newHandler(inbox)
 	if err != nil {
-		return "", nil, false, err
+		return "", nil, nil, false, err
 	}
 
 	var ln net.Listener
@@ -138,14 +295,15 @@ func startServer() (url string, server *http.Server, reuseExisting bool, err err
 			break
 		}
 		if isFolioRunning(addr) {
-			return fmt.Sprintf("http://%s/", addr), nil, true, nil
+			forwardFilesToExisting(addr, initialPaths)
+			return fmt.Sprintf("http://%s/", addr), nil, nil, true, nil
 		}
 	}
 
 	if ln == nil {
 		ln, err = net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			return "", nil, false, err
+			return "", nil, nil, false, err
 		}
 	}
 
@@ -157,5 +315,5 @@ func startServer() (url string, server *http.Server, reuseExisting bool, err err
 		_ = srv.Serve(ln)
 	}()
 
-	return fmt.Sprintf("http://%s/", ln.Addr().String()), srv, false, nil
+	return fmt.Sprintf("http://%s/", ln.Addr().String()), srv, inbox, false, nil
 }

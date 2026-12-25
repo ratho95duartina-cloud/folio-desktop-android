@@ -3,8 +3,6 @@
     <style name="AppTheme" parent="android:Theme.DeviceDefault.Light.NoActionBar">
         <item name="android:windowBackground">@color/folio_bg</item>
         <item name="android:colorBackground">@color/folio_bg</item>
-        <item name="android:statusBarColor">@color/folio_bg</item>
-        <item name="android:navigationBarColor">@color/folio_bg</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

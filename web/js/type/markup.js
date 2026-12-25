@@ -38,14 +38,48 @@ export function unzip(bytes) {
     at += 46 + n + x + c;
   }
   const lower = new Map([...files.keys()].map((k) => [k.toLowerCase(), k]));
+  const MAX_EPUB_ENTRY_BYTES = 64 * 1024 * 1024; // 64 MiB per entry
+  const MAX_EPUB_TOTAL_BYTES = 256 * 1024 * 1024; // 256 MiB total
+  let totalRead = 0;
   const read = async (name) => {
     const f = files.get(name) || files.get(lower.get(name.toLowerCase()));
     if (!f) return null;
     const from = f.at + 30 + v.getUint16(f.at + 26, true) + v.getUint16(f.at + 28, true);
     const raw = bytes.subarray(from, from + f.size);
-    if (f.how === 0) return raw;
+    const remaining = MAX_EPUB_TOTAL_BYTES - totalRead;
+    if (remaining <= 0) throw new Error('EPUB exceeds total decompression size limit');
+    if (f.how === 0) {
+      if (raw.byteLength > remaining) throw new Error('EPUB exceeds total size limit');
+      totalRead += raw.byteLength;
+      return raw;
+    }
     if (f.how !== 8) throw new Error('packed in an unknown way');
-    return new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+    const limit = Math.min(MAX_EPUB_ENTRY_BYTES, remaining);
+    const reader = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > limit) {
+          await reader.cancel();
+          throw new Error('EPUB entry exceeds decompression size limit');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    totalRead += size;
+    const out = new Uint8Array(size);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
   };
   return { names: [...files.keys()], size: (n) => (files.has(n) ? files.get(n).size : 0), read, text: async (n) => { const b = await read(n); return b && worded(b); } };
 }

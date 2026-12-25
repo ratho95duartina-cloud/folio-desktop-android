@@ -1,17 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 )
 
 func TestEmbeddedAssetsAndServiceWorker(t *testing.T) {
-	handler, err := newHandler()
+	handler, err := newHandler(newFileInbox())
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
 	}
@@ -70,4 +72,46 @@ func TestEmbeddedAssetsAndServiceWorker(t *testing.T) {
 		}
 	}
 	t.Logf("Verified all %d files listed in sw.js", len(files))
+}
+
+func TestDesktopFileInboxFlow(t *testing.T) {
+	tmp := t.TempDir()
+	sample := filepath.Join(tmp, "livro.txt")
+	if err := os.WriteFile(sample, []byte("Capitulo 1"), 0o644); err != nil {
+		t.Fatalf("write sample: %v", err)
+	}
+
+	inbox := newFileInbox()
+	handler, err := newHandler(inbox)
+	if err != nil {
+		t.Fatalf("newHandler: %v", err)
+	}
+
+	payload, _ := json.Marshal(map[string][]string{"paths": {sample}})
+	req := httptest.NewRequest(http.MethodPost, inboxAddPath, bytes.NewReader(payload))
+	req.RemoteAddr = "127.0.0.1:55555"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST %s returned %d", inboxAddPath, rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, inboxPath, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s returned %d", inboxPath, rec.Code)
+	}
+	var list []inboxItem
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("unmarshal inbox: %v", err)
+	}
+	if len(list) != 1 || list[0].Name != "livro.txt" {
+		t.Fatalf("unexpected inbox items: %+v", list)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, inboxFilePref+list[0].ID, nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "Capitulo 1" {
+		t.Fatalf("GET inbox file returned %d %q", rec.Code, rec.Body.String())
+	}
 }

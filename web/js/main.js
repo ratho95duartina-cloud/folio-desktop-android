@@ -1012,6 +1012,10 @@ class App {
   }
 
   pickFolder() {
+    if (window.FolioAndroid && typeof window.FolioAndroid.pickFolder === 'function') {
+      window.FolioAndroid.pickFolder();
+      return;
+    }
     const input = document.getElementById('folder-input');
     input.value = '';
     input.click();
@@ -1668,13 +1672,76 @@ class App {
 
 const app = new App();
 window.folio = app;
-app.init().catch((err) => {
-  console.error(err);
-  const p = document.createElement('p');
-  p.style.cssText = 'position:fixed;left:16px;bottom:60px;font:12px monospace';
-  p.textContent = `Could not start: ${String(err.message || err)}`;
-  document.body.appendChild(p);
-});
+
+/** Used by Android's Back / predictive-back handler to close UI layers before exiting. */
+app.handleBack = () => {
+  if (app.ui && app.ui.escape()) return true;
+  if (app.peek) {
+    app.clearPeek();
+    return true;
+  }
+  if (app.reader && app.reader.isOpen) {
+    app.reader.close();
+    return true;
+  }
+  return false;
+};
+
+/** Used by Windows wrapper to import files passed via command line or file association. */
+app.checkDesktopInbox = async () => {
+  try {
+    const res = await fetch('/__folio_inbox', { cache: 'no-store' });
+    if (!res.ok) return;
+    const list = await res.json();
+    if (!Array.isArray(list) || !list.length) return;
+    const files = [];
+    for (const item of list) {
+      const fRes = await fetch(`/__folio_inbox/${encodeURIComponent(item.id)}`, { cache: 'no-store' });
+      if (!fRes.ok) continue;
+      const blob = await fRes.blob();
+      files.push(new File([blob], item.name, { type: item.type || blob.type || '' }));
+    }
+    if (files.length) await app.addFiles(files);
+  } catch {
+    /* ignore when not running inside the Windows desktop wrapper */
+  }
+};
+
+/** Used by Android wrapper to import shared/opened files (ACTION_VIEW / ACTION_SEND / folder picker). */
+app.importNativeFiles = async (items) => {
+  if (!Array.isArray(items) || !items.length) return;
+  const files = [];
+  for (const item of items) {
+    try {
+      const res = await fetch(item.url, { cache: 'no-store' });
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      files.push(new File([blob], item.name, { type: item.type || blob.type || '' }));
+    } catch {
+      /* skip unreadable item */
+    }
+  }
+  if (files.length) await app.addFiles(files);
+};
+
+app.init()
+  .then(() => {
+    app.checkDesktopInbox();
+    if (window.FolioAndroid && typeof window.FolioAndroid.onAppReady === 'function') {
+      try {
+        window.FolioAndroid.onAppReady();
+      } catch {
+        /* ignore */
+      }
+    }
+  })
+  .catch((err) => {
+    console.error(err);
+    const p = document.createElement('p');
+    p.style.cssText = 'position:fixed;left:16px;bottom:60px;font:12px monospace';
+    p.textContent = `Could not start: ${String(err.message || err)}`;
+    document.body.appendChild(p);
+  });
 
 // Offline support. Service workers need a secure context (https:// or localhost); add ?dev to the URL
 // while editing the app so a cached copy never shadows your changes.

@@ -3,20 +3,26 @@ package io.folio.reader;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.res.AssetManager;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.util.Base64;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -26,8 +32,13 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
@@ -37,21 +48,32 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class MainActivity extends Activity {
     private static final String APP_HOST = "appassets.androidplatform.net";
     private static final String APP_ORIGIN = "https://" + APP_HOST;
     // ?dev skips Service Worker registration because all assets are bundled in the APK.
     private static final String START_URL = APP_ORIGIN + "/?dev";
+    private static final String NATIVE_PREFIX = "/__folio_native/";
     private static final String WEB_ROOT = "web/";
     private static final int PAPER_COLOR = Color.parseColor("#e6e3db");
 
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_CREATE_DOCUMENT = 1002;
+    private static final int REQ_OPEN_FOLDER = 1003;
+
+    private static final int MAX_FOLDER_FILES = 500;
+    private static final int MAX_FOLDER_DEPTH = 6;
 
     private static final Map<String, String> EXTRA_MIME = new HashMap<>();
     static {
@@ -75,12 +97,30 @@ public class MainActivity extends Activity {
         EXTRA_MIME.put("md", "text/markdown");
     }
 
+    private static final class StagedFile {
+        final Uri uri;
+        final String name;
+        final String mime;
+
+        StagedFile(Uri uri, String name, String mime) {
+            this.uri = uri;
+            this.name = name;
+            this.mime = mime;
+        }
+    }
+
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
+    private OnBackInvokedCallback backCallback;
 
     private final Object exportLock = new Object();
     private File pendingExportFile;
     private OutputStream activeExportStream;
+
+    private final Object incomingLock = new Object();
+    private final List<String> pendingIncomingIds = new ArrayList<>();
+    private final Map<String, StagedFile> stagedFiles = new ConcurrentHashMap<>();
+    private volatile boolean appReady = false;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -91,6 +131,7 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(PAPER_COLOR);
         setContentView(root);
         applySystemBarsAndInsets(root);
+        registerBackHandler();
 
         try {
             webView = new WebView(this);
@@ -100,7 +141,6 @@ public class MainActivity extends Activity {
             WebSettings settings = webView.getSettings();
             settings.setJavaScriptEnabled(true);
             settings.setDomStorageEnabled(true);
-            settings.setDatabaseEnabled(true);
             settings.setAllowFileAccess(false);
             settings.setAllowContentAccess(true);
             settings.setUseWideViewPort(true);
@@ -110,7 +150,7 @@ public class MainActivity extends Activity {
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setSupportMultipleWindows(false);
 
-            webView.addJavascriptInterface(new SaveBridge(), "FolioAndroid");
+            webView.addJavascriptInterface(new FolioBridge(), "FolioAndroid");
             webView.setWebViewClient(new LocalAssetClient(getAssets()));
             webView.setWebChromeClient(new FileChooserChromeClient());
             webView.setDownloadListener(new ExportDownloadListener());
@@ -124,24 +164,70 @@ public class MainActivity extends Activity {
             } else {
                 webView.loadUrl(START_URL);
             }
+
+            handleIncomingIntent(getIntent());
         } catch (Throwable t) {
             showStartupError(root, t);
         }
     }
 
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
+    }
+
+    private void registerBackHandler() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backCallback = this::handleBackAction;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+                && event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && event.getAction() == KeyEvent.ACTION_UP) {
+            handleBackAction();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private void handleBackAction() {
+        if (webView == null) {
+            finish();
+            return;
+        }
+        String js = "(function(){try{return !!(window.folio&&window.folio.handleBack&&window.folio.handleBack());}catch(e){return false;}})();";
+        webView.evaluateJavascript(js, value -> {
+            if ("true".equals(value)) {
+                return;
+            }
+            if (webView != null && webView.canGoBack()) {
+                webView.goBack();
+            } else {
+                finish();
+            }
+        });
+    }
+
     private void showStartupError(FrameLayout root, Throwable t) {
-        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(PAPER_COLOR);
-        android.widget.TextView tv = new android.widget.TextView(this);
+        TextView tv = new TextView(this);
         tv.setTextColor(Color.parseColor("#222222"));
         tv.setTextSize(14f);
         tv.setPadding(48, 48, 48, 48);
         tv.setTextIsSelectable(true);
-        java.io.StringWriter sw = new java.io.StringWriter();
-        t.printStackTrace(new java.io.PrintWriter(sw));
+        StringWriter sw = new StringWriter();
+        t.printStackTrace(new PrintWriter(sw));
         tv.setText("Folio could not start WebView on this device.\n\n"
                 + "Try updating \"Android System WebView\" in Google Play Store.\n\n"
-                + "Details:\n" + sw.toString());
+                + "Details:\n" + sw);
         scroll.addView(tv);
         root.removeAllViews();
         root.addView(scroll, new FrameLayout.LayoutParams(
@@ -149,13 +235,8 @@ public class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT));
     }
 
+    @SuppressWarnings("deprecation")
     private void applySystemBarsAndInsets(View root) {
-        try {
-            getWindow().setStatusBarColor(PAPER_COLOR);
-            getWindow().setNavigationBarColor(PAPER_COLOR);
-        } catch (Throwable ignored) {
-        }
-
         View decor = getWindow().getDecorView();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
@@ -199,6 +280,184 @@ public class MainActivity extends Activity {
         root.requestApplyInsets();
     }
 
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String action = intent.getAction();
+        List<Uri> uris = new ArrayList<>();
+
+        if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
+            uris.add(intent.getData());
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            Uri stream = getStreamExtra(intent);
+            if (stream != null) {
+                uris.add(stream);
+            }
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Uri> list = getStreamListExtra(intent);
+            if (list != null) {
+                uris.addAll(list);
+            }
+        }
+
+        if (uris.isEmpty()) {
+            return;
+        }
+        enqueueIncomingUris(uris);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Uri getStreamExtra(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class);
+        }
+        return intent.getParcelableExtra(Intent.EXTRA_STREAM);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ArrayList<Uri> getStreamListExtra(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class);
+        }
+        return intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+    }
+
+    private void enqueueIncomingUris(List<Uri> uris) {
+        ContentResolver resolver = getContentResolver();
+        List<String> newIds = new ArrayList<>();
+        for (Uri uri : uris) {
+            if (uri == null) continue;
+            String name = queryDisplayName(resolver, uri);
+            String mime = resolver.getType(uri);
+            if (mime == null || mime.trim().isEmpty()) {
+                mime = mimeTypeFor(name);
+            }
+            if (name == null || name.trim().isEmpty()) {
+                name = "document" + extForMime(mime);
+            }
+            String id = UUID.randomUUID().toString();
+            stagedFiles.put(id, new StagedFile(uri, name, mime));
+            newIds.add(id);
+        }
+        if (newIds.isEmpty()) {
+            return;
+        }
+        synchronized (incomingLock) {
+            pendingIncomingIds.addAll(newIds);
+        }
+        if (appReady) {
+            flushIncomingFiles();
+        }
+    }
+
+    private void flushIncomingFiles() {
+        List<String> ids;
+        synchronized (incomingLock) {
+            if (pendingIncomingIds.isEmpty()) {
+                return;
+            }
+            ids = new ArrayList<>(pendingIncomingIds);
+            pendingIncomingIds.clear();
+        }
+
+        JSONArray arr = new JSONArray();
+        for (String id : ids) {
+            StagedFile sf = stagedFiles.get(id);
+            if (sf == null) continue;
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("url", NATIVE_PREFIX + id);
+                obj.put("name", sf.name);
+                obj.put("type", sf.mime);
+                arr.put(obj);
+            } catch (Exception ignored) {
+            }
+        }
+        if (arr.length() == 0) {
+            return;
+        }
+        String js = "window.folio && window.folio.importNativeFiles && window.folio.importNativeFiles(" + arr + ");";
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(js, null);
+            }
+        });
+    }
+
+    private void collectFolderUris(Uri treeUri, String parentDocId, int depth, List<Uri> out) {
+        if (depth > MAX_FOLDER_DEPTH || out.size() >= MAX_FOLDER_FILES) {
+            return;
+        }
+        ContentResolver resolver = getContentResolver();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] projection = new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor c = resolver.query(childrenUri, projection, null, null, null)) {
+            if (c == null) return;
+            while (c.moveToNext() && out.size() < MAX_FOLDER_FILES) {
+                String docId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    collectFolderUris(treeUri, docId, depth + 1, out);
+                } else if (isSupportedBook(name, mime)) {
+                    out.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, docId));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean isSupportedBook(String name, String mime) {
+        if (name != null) {
+            String low = name.toLowerCase(Locale.ROOT);
+            if (low.endsWith(".pdf") || low.endsWith(".epub") || low.endsWith(".txt") || low.endsWith(".md")) {
+                return true;
+            }
+        }
+        if (mime != null) {
+            return "application/pdf".equals(mime)
+                    || "application/epub+zip".equals(mime)
+                    || "text/plain".equals(mime)
+                    || "text/markdown".equals(mime)
+                    || "text/x-markdown".equals(mime);
+        }
+        return false;
+    }
+
+    private static String queryDisplayName(ContentResolver resolver, Uri uri) {
+        if ("content".equalsIgnoreCase(uri.getScheme())) {
+            try (Cursor c = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    String n = c.getString(0);
+                    if (n != null && !n.trim().isEmpty()) {
+                        return n;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        String last = uri.getLastPathSegment();
+        if (last != null) {
+            int slash = last.lastIndexOf('/');
+            return slash >= 0 ? last.substring(slash + 1) : last;
+        }
+        return "document";
+    }
+
+    private static String extForMime(String mime) {
+        if ("application/pdf".equals(mime)) return ".pdf";
+        if ("application/epub+zip".equals(mime)) return ".epub";
+        if ("text/markdown".equals(mime) || "text/x-markdown".equals(mime)) return ".md";
+        if ("text/plain".equals(mime)) return ".txt";
+        if ("application/zip".equals(mime)) return ".zip";
+        return "";
+    }
+
     private final class LocalAssetClient extends WebViewClient {
         private final AssetManager assets;
 
@@ -214,6 +473,25 @@ public class MainActivity extends Activity {
             }
 
             String reqPath = uri.getPath();
+            if (reqPath != null && reqPath.startsWith(NATIVE_PREFIX)) {
+                String id = reqPath.substring(NATIVE_PREFIX.length());
+                StagedFile sf = stagedFiles.remove(id);
+                if (sf == null) {
+                    return errorResponse(404, "Not Found");
+                }
+                try {
+                    InputStream is = getContentResolver().openInputStream(sf.uri);
+                    if (is == null) {
+                        return errorResponse(404, "Unavailable");
+                    }
+                    Map<String, String> headers = new HashMap<>();
+                    headers.put("Cache-Control", "no-store");
+                    return new WebResourceResponse(sf.mime, isTextMime(sf.mime) ? "UTF-8" : null, 200, "OK", headers, is);
+                } catch (Exception e) {
+                    return errorResponse(403, "Cannot read file");
+                }
+            }
+
             if (reqPath == null || reqPath.isEmpty() || "/".equals(reqPath)) {
                 reqPath = "index.html";
             } else if (reqPath.startsWith("/")) {
@@ -258,7 +536,7 @@ public class MainActivity extends Activity {
         }
 
         @Override
-        public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
             if (view == webView && view.getParent() instanceof FrameLayout) {
                 FrameLayout parent = (FrameLayout) view.getParent();
                 view.destroy();
@@ -282,7 +560,6 @@ public class MainActivity extends Activity {
 
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
-            // Use */* so Android file managers always show .epub, .md, and .zip backups.
             intent.setType("*/*");
 
             boolean allowMultiple = params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
@@ -314,7 +591,7 @@ public class MainActivity extends Activity {
                         + "    const res = await fetch(u);"
                         + "    const buf = new Uint8Array(await res.arrayBuffer());"
                         + "    if (!FolioAndroid.beginSave(name, mime)) return;"
-                        + "    const chunk = 196608;" // divisible by 3 for clean base64 chunks
+                        + "    const chunk = 196608;"
                         + "    for (let i = 0; i < buf.length; i += chunk) {"
                         + "      const slice = buf.subarray(i, Math.min(i + chunk, buf.length));"
                         + "      let bin = '';"
@@ -333,7 +610,27 @@ public class MainActivity extends Activity {
         }
     }
 
-    private final class SaveBridge {
+    private final class FolioBridge {
+        @JavascriptInterface
+        public void onAppReady() {
+            appReady = true;
+            flushIncomingFiles();
+        }
+
+        @JavascriptInterface
+        public void pickFolder() {
+            runOnUiThread(() -> {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                    startActivityForResult(intent, REQ_OPEN_FOLDER);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this,
+                            "Não foi possível abrir o seletor de pastas.", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
         @JavascriptInterface
         public boolean beginSave(String filename, String mime) {
             synchronized (exportLock) {
@@ -425,6 +722,24 @@ public class MainActivity extends Activity {
             }
             filePathCallback.onReceiveValue(results);
             filePathCallback = null;
+            return;
+        }
+
+        if (requestCode == REQ_OPEN_FOLDER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri treeUri = data.getData();
+                new Thread(() -> {
+                    List<Uri> found = new ArrayList<>();
+                    String docId = DocumentsContract.getTreeDocumentId(treeUri);
+                    collectFolderUris(treeUri, docId, 0, found);
+                    if (found.isEmpty()) {
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                "Nenhum livro PDF, EPUB, TXT ou MD encontrado nesta pasta.", Toast.LENGTH_SHORT).show());
+                    } else {
+                        enqueueIncomingUris(found);
+                    }
+                }).start();
+            }
             return;
         }
 
@@ -528,15 +843,6 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-        } else {
-            super.onBackPressed();
-        }
-    }
-
-    @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         if (webView != null) {
@@ -562,6 +868,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+            backCallback = null;
+        }
         cleanupPendingExport();
         if (filePathCallback != null) {
             filePathCallback.onReceiveValue(null);

@@ -93,6 +93,31 @@ export async function unzip(file) {
   const d = await view(dir, dir + size);
   const out = new Map();
   const dec = new TextDecoder();
+const MAX_ENTRY_BYTES = 256 * 1024 * 1024; // 256 MiB per entry
+const MAX_TOTAL_BYTES = 1024 * 1024 * 1024; // 1 GiB total uncompressed
+
+async function inflateLimited(blob, maxBytes, type = 'application/octet-stream') {
+  const reader = blob.stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error('ZIP entry exceeds decompression size limit');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new Blob(chunks, { type });
+}
+
+  let totalUncompressed = 0;
   for (let p = 0; p + 46 <= d.byteLength && d.getUint32(p, true) === 0x02014b50; ) {
     const how = d.getUint16(p + 10, true);
     let len = d.getUint32(p + 20, true);
@@ -114,8 +139,16 @@ export async function unzip(file) {
     const h = await view(from, from + 30);
     const start = from + 30 + h.getUint16(26, true) + h.getUint16(28, true);
     let blob = file.slice(start, start + len);
-    if (how === 8) blob = await new Response(blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
-    else if (how) continue;
+    const remaining = MAX_TOTAL_BYTES - totalUncompressed;
+    if (remaining <= 0) throw new Error('ZIP archive exceeds total decompression size limit');
+    if (how === 8) {
+      blob = await inflateLimited(blob, Math.min(MAX_ENTRY_BYTES, remaining));
+    } else if (how) {
+      continue;
+    } else if (blob.size > remaining) {
+      throw new Error('ZIP archive exceeds total size limit');
+    }
+    totalUncompressed += blob.size;
     out.set(name, blob);
   }
   return out;
