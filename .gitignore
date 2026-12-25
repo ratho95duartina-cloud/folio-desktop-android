@@ -1,0 +1,14 @@
+# Signing keys (never commit!)
+*.jks
+*.keystore
+
+# Build artifacts & copied assets
+*.exe
+*.apk
+android/build/
+android/assets/web/
+windows/web/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
